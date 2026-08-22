@@ -6,7 +6,7 @@ description: >
   "do a SAST scan", "check for [vulnerability type] in code", "audit source code", or requests a security
   code review of any language or framework. Covers 34 vulnerability classes across web, API, auth, mobile, and logic layers.
 metadata:
-  version: "1.3.2"
+  version: "1.4.0"
   domain: application-security
   references: 34 vulnerability knowledge bases
 ---
@@ -91,9 +91,42 @@ references/session_fixation.md           — Session fixation
 
 ---
 
-### Step 3: Analyze Code — Source→Sink Taint Tracking
+### Step 3: Analyze Code — Bidirectional Taint Tracking
 
-For each loaded vulnerability class, perform taint analysis:
+Taint analysis runs in **two passes**. Pass A is mandatory and runs first.
+
+#### Pass A — Sink-First Sweep (mandatory, run before Pass B)
+
+Forward tracing from every source does not converge on a real codebase: a mid-size service has
+hundreds of request parameters but only a handful of dangerous sinks. Enumerate the sinks first,
+then walk backward. This pass is cheap, bounded, and has far higher recall.
+
+1. **Inventory every dangerous sink in scope** with a grep sweep. Record the total count — it is
+   usually 5–50 for a whole repo, and every one must be individually accounted for.
+
+| Class | Sink grep (Java example — adapt per language) |
+|-------|---------------------------------------------|
+| Filesystem read/write | `new File(`, `FileOutputStream`, `FileInputStream`, `Files.(write|copy|newOutputStream|newInputStream|createFile|delete)`, `Paths.get(`, `transferTo(`, `RandomAccessFile` |
+| Command exec | `Runtime.getRuntime().exec`, `ProcessBuilder`, `bash -c` |
+| SQL | `createQuery`, `createNativeQuery`, `@Query`, `jdbcTemplate.(query|update)`, string-concatenated SQL |
+| Deserialization | `readObject`, `ObjectMapper.readValue` with polymorphic typing, `Yaml.load`, `XMLDecoder` |
+| HTTP client | `RestTemplate`, `WebClient`, `HttpClient`, `URL.openConnection` |
+| Expression / template | `SpelExpressionParser`, `Ognl`, `ScriptEngine`, `freemarker.Template` |
+| Redirect | `sendRedirect`, `RedirectView`, `"redirect:" +` |
+
+2. **For each sink, walk backward** to every caller until you reach either an entry point
+   (controller/handler/listener/scheduled job) or a hardcoded constant.
+3. **Account for 100% of sinks.** Every sink gets one of: `TAINTED` (reaches an entry point),
+   `CONSTANT` (only ever fed literals), or `UNREACHED` (no caller found — state this explicitly).
+   Never leave a sink unexamined; never sample.
+
+**Report the sink inventory in the scan output** — total sinks found, and the disposition of each.
+A scan that does not state its sink count has not completed Pass A.
+
+#### Pass B — Source-First Tracing
+
+After Pass A, trace forward from sources to catch classes whose sink is diffuse
+(XSS, IDOR, business logic, authz) and therefore not greppable as a sink list.
 
 1. **Identify Sources** — User-controlled input entry points:
    - HTTP params, headers, cookies, request body
@@ -121,7 +154,37 @@ For each loaded vulnerability class, perform taint analysis:
    - Parameterization (prepared statements)
    - Framework-native protections
 
-5. **Determine Preliminary Verdict**:
+   **Never infer sanitization from a name.** A helper called `createFileName`, `sanitize`,
+   `normalizePath`, `buildSafeX`, or `validateY` is only a sanitizer if you have read its body and
+   confirmed every branch constrains the value. Open the function. Trace each return path.
+
+   **Decoy-sanitizer shape (high-frequency real-world bug):** a helper whose *safe* behaviour lives
+   in the fall-through branch while an early return passes user input through untouched.
+
+   ```java
+   static String createFileName(String fileName, String feature, LocalDateTime t, String ext) {
+       if (StringUtils.isNotBlank(fileName)) {
+           return fileName + ext;          // ← tainted, zero filtering: the ATTACKER-REACHED branch
+       }
+       return feature + "_" + format(t) + ext;   // ← the safe branch, only taken when input is absent
+   }
+   ```
+
+   Rule: when a helper branches on "did the caller supply a value?", the supplied-value branch is
+   the attacker's branch. Evaluate the sink against **that** branch, not the default one.
+
+5. **Cross-Layer & Async Continuation** — a taint path does not end at a layer boundary. Continue
+   tracing through:
+   - Controller → Service → Repository/Util hops, including into a different file/package
+   - `@Async`, `@Scheduled`, `CompletableFuture`, thread pools, message queues, event listeners.
+     Leaving the request thread does **not** detoxify data — the value is still attacker-supplied.
+   - **Re-derived arguments**: check what the caller actually passes. A controller may compute a
+     local `String fileName = sanitize(param.getFileName())` and then still hand the raw
+     `param.getFileName()` to the service. Compare the argument expression at the call site
+     against the sanitized local — they are frequently not the same value.
+   - Values re-entering a helper a second time downstream (the sink-side call is the one that counts)
+
+6. **Determine Preliminary Verdict**:
    - **VULN**: Taint reaches sink with no effective sanitization
    - **LIKELY VULN**: Sanitization present but bypassable per reference heuristics
    - **SAFE**: Effective sanitization or no taint path
@@ -227,6 +290,50 @@ Judge Verdict:  CONFIRMED / LIKELY / NEEDS CONTEXT / FALSE POSITIVE
 
 ---
 
+#### Under-Reporting Guardrails
+
+The guardrails above suppress. These **override** them — a suppression rule must never fire on the
+cases below. Every rule here exists because a real vulnerability was previously missed.
+
+**Authority-escalation overrides the trusted-role rules.** The `Trusted admin role` and
+`Operator self-harm` rules apply *only* to the authority the role legitimately holds. They do
+**not** apply when the input crosses from application-data authority into host, filesystem,
+network, or process authority.
+
+| Role authority (in scope, suppressible) | Escalated authority (ALWAYS report) |
+|---|---|
+| Edit/export/delete records the role owns | Write, read, or delete arbitrary paths on the app server |
+| Configure app settings via the admin UI | Execute commands, load classes, deserialize into gadgets |
+| Query data the role is entitled to | Make the server originate requests to attacker-chosen hosts |
+
+A CMS admin is authorized to export a CSV. A CMS admin is **not** authorized to choose where on the
+server's disk that CSV lands. That is a trust-boundary crossing, and it is a finding at full
+severity regardless of the authentication in front of it.
+
+**Do not suppress on constrained impact.** A finding stands even when the primitive is partial:
+- Extension is forced (`.csv`, `.png`) → still arbitrary-path write. Report it.
+- Attacker cannot read back what was written → still a write primitive. Report it.
+- Overwrite only, no new-file creation (or vice versa) → still a finding.
+- No obvious escalation to RCE → impact is still overwrite / disk exhaustion / web-root drop.
+  Absence of an RCE chain is not absence of a vulnerability.
+
+**Do not suppress because a parameter's name sounds benign.** `fileName`, `name`, `title`, `label`,
+`id`, `key`, `type`, `format` are routinely passed straight to dangerous sinks. Dual-use parameters
+are the classic miss: the same `fileName` may be used safely in a `Content-Disposition` header in
+one method and unsafely in `new File()` in another. Seeing the safe use **first** does not clear the
+parameter. Evaluate every sink it reaches, independently.
+
+**Severity Downgrade Rule does not apply to authority escalation.** Requiring authentication
+downgrades a finding only when the authenticated role was already entitled to the outcome. When
+authentication merely gates access to an escalated-authority primitive (table above), do not
+downgrade — and never let a downgrade drop a finding out of the report entirely. Downgrading
+changes the severity label; it never changes whether the finding is reported.
+
+**Sink accounting is not optional.** If Pass A found N sinks and the report explains fewer than N,
+the scan is incomplete — not clean. Re-run the unexplained sinks before reporting.
+
+---
+
 #### Pre-Report Checklist
 
 - [ ] Public-facing service, or internal-by-design (zero auth everywhere + internal infra refs)?
@@ -241,7 +348,12 @@ Judge Verdict:  CONFIRMED / LIKELY / NEEDS CONTEXT / FALSE POSITIVE
 - [ ] Terraform state with `Sensitive: true` — by design?
 - [ ] DoS: is the upper bound attacker-controllable and unbounded?
 - [ ] CI/CD mutable tags: same org or third-party?
-- [ ] Admin action within the admin's designed trust boundary?
+- [ ] Admin action within the admin's designed trust boundary — or does it reach host/filesystem/process authority the role was never granted?
+- [ ] Pass A sink inventory: is every sink found accounted for as TAINTED / CONSTANT / UNREACHED?
+- [ ] Did any "sanitizer" get credited on its name alone, without reading every return path?
+- [ ] Did any trace stop at an `@Async` / queue / thread-pool boundary instead of continuing?
+- [ ] At each call site, is the argument passed the sanitized local — or the raw source re-read?
+- [ ] Was a finding dropped only because impact was constrained (fixed extension, no read-back, no RCE chain)?
 
 ---
 
@@ -288,10 +400,17 @@ When producing a full report, write to `sast_report.md` (or user-specified path)
 ```markdown
 # SAST Security Report — <target>
 Date: <date>
-Analyzer: llm-sast-scanner v1.3
+Analyzer: llm-sast-scanner v1.4
 
 ## Executive Summary
 <2-3 sentences: total findings by severity, most critical issue>
+
+## Coverage — Sink Inventory (Pass A)
+<Total sinks found per class, and the disposition of each: TAINTED / CONSTANT / UNREACHED.
+A report without this section is incomplete, not clean.>
+
+| Sink | File:Line | Disposition | Traced to |
+|------|-----------|-------------|-----------|
 
 ## Critical Findings
 ## High Findings

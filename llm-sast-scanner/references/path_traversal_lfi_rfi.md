@@ -9,8 +9,13 @@ Flawed file path handling and dynamic file inclusion give attackers a route to s
 
 ## Where to Look
 
-**Path Traversal**
+**Path Traversal (read)**
 - Read files outside intended roots via `../`, encoding, normalization gaps
+
+**Arbitrary File Write / Path Traversal (write) — CWE-22 / CWE-73**
+- Create, overwrite, or delete files outside intended roots
+- Sinks: file *writers*, temp-file creation, exports, report generation, log targets, archive extraction
+- Equally a finding as the read primitive — see the dedicated section below
 
 **Local File Inclusion (LFI)**
 - Include server-side files into interpreters/templates
@@ -421,11 +426,119 @@ File dest = new File(baseDir, filename).getCanonicalFile();
 if (!dest.getPath().startsWith(baseDir)) throw new SecurityException();
 ```
 
+## Arbitrary File Write via Traversal (CWE-73)
+
+Most of this reference is framed around **reading** files. The write primitive is missed far more
+often, because the analyst asks "can I read `/etc/passwd`?", answers no, and drops the finding.
+Ask the other question: **can the attacker choose where a file lands?**
+
+### Sink inventory — write side
+
+```java
+new File(tainted)                              // then handed to any writer
+new FileOutputStream(tainted)
+new FileWriter(tainted)  /  new PrintWriter(tainted)
+new RandomAccessFile(tainted, "rw")
+Files.write(Paths.get(tainted), ...)
+Files.newOutputStream(Paths.get(tainted))
+Files.copy(src, Paths.get(tainted))
+Files.createFile / createDirectories / move / delete(Paths.get(tainted))
+multipartFile.transferTo(new File(tainted))
+new CsvWriter(new File(tainted))               // and any library writer taking a File/path
+```
+
+Python: `open(tainted, 'w')`, `shutil.copy/move(_, tainted)`, `os.makedirs`, `Path(tainted).write_*`
+Node: `fs.writeFile/createWriteStream/renameSync/copyFile(tainted, …)`
+.NET: `File.WriteAllText/Create/Move/Copy`, `new FileStream(tainted, FileMode.Create)`
+
+### Where the tainted filename comes from
+
+Export/report/download features are the highest-yield surface. A client-supplied "what should this
+file be called?" value flows to a **server-side temp file** before being streamed or uploaded:
+
+- `POST /export` with `{"fileName": "..."}` → server writes `new File(fileName)` then uploads it
+- Report generators, PDF/CSV/XLSX builders, backup and dump endpoints
+- Log-path or output-directory settings writable through an admin API
+- `Content-Disposition` filename echoed from upload metadata
+- `ZipEntry.getName()` on extract (Zip Slip)
+
+### Detection rule
+
+Tainted string reaches any write sink with **no** `getCanonicalPath()`/`toRealPath()` +
+`startsWith(base)` check → **VULN**. Specifically:
+
+- **Bare relative path is still a finding.** `new File(fileName)` with no base directory resolves
+  against the process CWD. `../../../../opt/app/public/x` escapes it. The absence of a base
+  directory makes this *worse*, not safer — there is nothing to canonicalize against.
+- **A forced extension does not fix it.** `fileName + ".csv"` still permits
+  `../../../var/www/html/shell` → `/var/www/html/shell.csv`. Impact remains: write into
+  web-accessible directories, overwrite existing files of that type, fill the disk. Report it;
+  note the extension constraint in the impact statement, do not use it to suppress.
+- **`Paths.get(base).resolve(tainted)` is NOT a sanitizer.** If `tainted` is absolute, `resolve()`
+  discards `base` entirely and returns the attacker's path. Same for .NET `Path.Combine`.
+- **The safe pattern is stripping, not joining:** `Paths.get(tainted).getFileName().toString()`
+  discards all directory components — followed by a canonical-path prefix check.
+
+### Impact — state it even without an RCE chain
+
+Do not require a path to RCE before reporting. A write primitive is a finding on its own:
+
+1. **Web-root drop** — write into a served directory (`.csv`, `.html`, `.svg` are all servable)
+2. **Overwrite** — clobber existing config, data, or report files of the same extension
+3. **Disk exhaustion** — unbounded writes to a chosen partition → DoS
+4. **Escalation** — where extension is unconstrained: `.jsp`/`.php` webshell, cron entry,
+   `.ssh/authorized_keys`, systemd unit, application config → RCE
+
+### Worked example — the shape that gets missed
+
+```java
+// Controller — request body field, no @Pattern / @Size / validation annotation
+exportCSVService.genAndExportTMSCaseList(requestDto, param.getFileName(), admin, id);
+
+// Service — @Async, so the trace leaves the request thread
+@Async("ioThreadPool")
+public void genAndExportTMSCaseList(..., String fileName, ...) {
+    fileName = HutoolCSVUtil.createFileName(fileName, "tms_case_list", null, ".csv");
+    File tempFile = new File(fileName);        // ← SINK: arbitrary path, CWD-relative
+    try (CsvWriter writer = openCSVWriter(tempFile)) { ... }
+}
+
+// Util — looks like a sanitizer, is a pass-through on the attacker's branch
+public static String createFileName(String fileName, String feature, LocalDateTime t, String ext) {
+    if (StringUtils.isNotBlank(fileName)) return fileName + ext;   // ← no filtering at all
+    return feature + "_" + format(t) + ext;
+}
+```
+
+Four independent reasons a scan drops this — check each one explicitly:
+1. The sink is a **write**, and the analyst was looking for a read.
+2. `createFileName` **sounds** like a sanitizer; its body was never opened.
+3. The chain spans **controller → service → util across three files**, over an `@Async` boundary.
+4. The endpoint is **admin-authenticated**, so a trusted-role rule suppressed it — but choosing a
+   filesystem path was never within the admin's granted authority.
+
+Fix:
+
+```java
+String safe = Paths.get(fileName).getFileName().toString();     // strip all directory components
+if (!safe.matches("[A-Za-z0-9._-]{1,100}")) throw new IllegalArgumentException();
+File dest = new File(EXPORT_DIR, safe).getCanonicalFile();
+if (!dest.getCanonicalPath().startsWith(new File(EXPORT_DIR).getCanonicalPath() + File.separator))
+    throw new SecurityException("path traversal");
+```
+
+Better still: ignore the client's filename for the on-disk name entirely. Generate the temp file
+server-side (`Files.createTempFile`) and use the client value **only** in the
+`Content-Disposition` response header, where it never touches the filesystem.
+
 ## PHP/Java TRUE POSITIVE Detection Summary
 
 - `include/require($_GET['page'])` with no realpath validation → **CONFIRM** (LFI, RCE with wrappers)
 - `str_replace('../', '', input)` used as traversal protection → **CONFIRM** (bypassable with `....//`)
 - `new File(baseDir, userInput)` without `getCanonicalFile().startsWith(baseDir)` check → **CONFIRM**
+- `new File(userInput)` with no base dir at all, fed to any writer → **CONFIRM** (CWD-relative arbitrary write; a forced extension does not clear it)
+- Helper returning `userInput + ext` on an `isNotBlank(userInput)` early-return branch → **CONFIRM** (pass-through, not a sanitizer)
+- `Paths.get(base).resolve(userInput)` / `Path.Combine(base, userInput)` with no canonical check → **CONFIRM** (absolute `userInput` discards `base`)
 - `ZipEntry.getName()` used directly in file path construction → **CONFIRM** (Zip Slip)
 - `Path.Combine(baseDir, userInput)` without `GetFullPath` + startsWith check → **CONFIRM** (.NET)
 - `ClassLoader.getResourceAsStream(userInput)` → **CONFIRM** (classpath file disclosure)
